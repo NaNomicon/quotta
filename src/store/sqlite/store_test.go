@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -113,7 +114,13 @@ func newTestStore(t *testing.T) *Store {
 func mustCountRows(t *testing.T, store *Store, table string, where string) int {
 	t.Helper()
 
-	count, err := store.countRows(context.Background(), table, where)
+	if store == nil || store.db == nil {
+		t.Fatal("store db is nil")
+	}
+
+	query := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, table, where)
+	var count int
+	err := store.db.QueryRowContext(context.Background(), query).Scan(&count)
 	if err != nil {
 		t.Fatalf("countRows(%s) error = %v", table, err)
 	}

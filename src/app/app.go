@@ -15,7 +15,6 @@ import (
 	"quotta/src/adapters/sample"
 	"quotta/src/config"
 	"quotta/src/core"
-	quottaSqlite "quotta/src/store/sqlite"
 )
 
 type Provider interface {
@@ -125,9 +124,8 @@ func (a *App) refresh(ctx context.Context, cfg config.Config) (refreshResult, er
 	results := make(chan providerResult, len(providers))
 	var wg sync.WaitGroup
 	for _, provider := range providers {
-		provider := provider
 		wg.Add(1)
-		go func() {
+		go func(provider Provider) {
 			defer wg.Done()
 			snapshot, err := provider.Fetch(ctx)
 			if err != nil {
@@ -135,7 +133,7 @@ func (a *App) refresh(ctx context.Context, cfg config.Config) (refreshResult, er
 				return
 			}
 			results <- providerResult{snapshot: snapshot}
-		}()
+		}(provider)
 	}
 	go func() {
 		wg.Wait()
@@ -215,8 +213,4 @@ func (p newAPIProvider) Fetch(ctx context.Context) (core.NormalizedSnapshot, err
 
 func loadConfig(path string) (config.Config, error) {
 	return config.Load(filepath.Clean(path))
-}
-
-func newSQLiteStore(path string) (*quottaSqlite.Store, error) {
-	return quottaSqlite.New(path)
 }

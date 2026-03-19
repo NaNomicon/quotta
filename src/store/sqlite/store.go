@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -148,19 +147,6 @@ ORDER BY ps.collected_at DESC, ps.id DESC
 	}
 
 	return snapshots, nil
-}
-
-func (s *Store) countRows(ctx context.Context, table string, where string) (int, error) {
-	if s == nil || s.db == nil {
-		return 0, errors.New("sqlite store is nil")
-	}
-
-	query := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, table, where)
-	var count int
-	if err := s.db.QueryRowContext(ctx, query).Scan(&count); err != nil {
-		return 0, err
-	}
-	return count, nil
 }
 
 func (s *Store) rowsForSnapshot(ctx context.Context, snapshotID int64) ([]core.QuotaRow, error) {
