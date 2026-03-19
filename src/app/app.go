@@ -5,6 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
+
+	"quotta/src/config"
+	"quotta/src/core"
 )
 
 type App struct{}
@@ -22,11 +26,21 @@ func (a *App) Run(_ context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 
-	if *watch {
-		_, err := fmt.Fprintln(stdout, "Watch mode: polling quotas (placeholder)")
+	cfg, err := loadConfig("quotta.toml")
+	if err != nil {
 		return err
 	}
 
-	_, err := fmt.Fprintln(stdout, "Current quotas: placeholder snapshot")
+	mode := core.ModeFromWatchFlag(*watch || cfg.App.Watch)
+	if mode == core.ModeWatch {
+		_, err = fmt.Fprintln(stdout, "Watch mode: polling quotas (placeholder)")
+		return err
+	}
+
+	_, err = fmt.Fprintln(stdout, "Current quotas: placeholder snapshot")
 	return err
+}
+
+func loadConfig(path string) (config.Config, error) {
+	return config.Load(filepath.Clean(path))
 }
