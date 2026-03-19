@@ -1,0 +1,7 @@
+# Quotta example config
+#
+# This placeholder file documents the MVP bootstrap layout.
+# Provider-specific settings will be added in later tasks.
+
+[app]
+watch = false
