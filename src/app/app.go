@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"quotta/src/adapters/newapi"
 	"quotta/src/adapters/sample"
@@ -34,16 +35,29 @@ type ConfigLoader func(path string) (config.Config, error)
 
 type Option func(*App)
 
+const defaultWatchInterval = 200 * time.Millisecond
+
+type ticker interface {
+	C() <-chan time.Time
+	Stop()
+}
+
+type tickerFactory func(time.Duration) ticker
+
 type App struct {
 	loadConfig ConfigLoader
 	registry   Registry
 	store      PollStore
+	newTicker  tickerFactory
 }
 
 func New(options ...Option) *App {
 	app := &App{
 		loadConfig: loadConfig,
 		registry:   builtInRegistry{},
+		newTicker: func(d time.Duration) ticker {
+			return realTicker{ticker: time.NewTicker(d)}
+		},
 	}
 	for _, option := range options {
 		option(app)
@@ -85,10 +99,32 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 
 	mode := core.ModeFromWatchFlag(*watch || cfg.App.Watch)
 	if mode == core.ModeWatch {
-		_, err = fmt.Fprintln(stdout, "Watch mode: polling quotas (placeholder)")
-		return err
+		if err := a.runRefreshCycle(ctx, cfg, stdout, stderr); err != nil {
+			return err
+		}
+		return a.runWatch(ctx, cfg, stdout, stderr)
 	}
 
+	return a.runRefreshCycle(ctx, cfg, stdout, stderr)
+}
+
+func (a *App) runWatch(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error {
+	ticker := a.newTicker(defaultWatchInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C():
+			if err := a.runRefreshCycle(ctx, cfg, stdout, stderr); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (a *App) runRefreshCycle(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error {
 	result, err := a.refresh(ctx, cfg)
 	if len(result.failures) > 0 {
 		if _, writeErr := fmt.Fprintln(stderr, strings.Join(result.failures, "\n")); writeErr != nil && err == nil {
@@ -213,4 +249,16 @@ func (p newAPIProvider) Fetch(ctx context.Context) (core.NormalizedSnapshot, err
 
 func loadConfig(path string) (config.Config, error) {
 	return config.Load(filepath.Clean(path))
+}
+
+type realTicker struct {
+	ticker *time.Ticker
+}
+
+func (t realTicker) C() <-chan time.Time {
+	return t.ticker.C
+}
+
+func (t realTicker) Stop() {
+	t.ticker.Stop()
 }

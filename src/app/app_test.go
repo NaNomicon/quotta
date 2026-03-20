@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -125,21 +126,50 @@ func TestRun_DefaultInvocationFailsWhenAllProvidersFail(t *testing.T) {
 	}
 }
 
-func TestRun_WatchFlagEntersWatchModePlaceholder(t *testing.T) {
+func TestRun_WatchFlagPollsUntilContextCancellation(t *testing.T) {
 	loader := func(string) (config.Config, error) {
 		return config.Config{App: &config.AppConfig{Watch: false}}, nil
 	}
 
-	app := New(WithConfigLoader(loader))
+	provider := &sequencedProvider{
+		id: "sample",
+		snapshots: []core.NormalizedSnapshot{
+			{ProviderID: "sample", CollectedAt: time.Unix(100, 0).UTC(), Rows: []core.QuotaRow{{Name: "requests", Used: 1, Limit: 100}}},
+			{ProviderID: "sample", CollectedAt: time.Unix(101, 0).UTC(), Rows: []core.QuotaRow{{Name: "requests", Used: 2, Limit: 100}}},
+		},
+	}
+	store := &recordingStore{}
+	app := New(
+		WithConfigLoader(loader),
+		WithRegistry(stubRegistry{providers: []Provider{provider}}),
+		WithStore(store),
+	)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var out bytes.Buffer
 	var errOut bytes.Buffer
-	if err := app.Run(context.Background(), []string{"quotta", "-w"}, &out, &errOut); err != nil {
+	go func() {
+		provider.waitForCalls(t, 2)
+		cancel()
+	}()
+
+	err := app.Run(ctx, []string{"quotta", "-w"}, &out, &errOut)
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run() error = %v", err)
 	}
 
-	if got := out.String(); !strings.Contains(got, "Watch mode") {
-		t.Fatalf("stdout = %q, want watch mode placeholder output", got)
+	stdout := out.String()
+	if strings.Contains(stdout, "placeholder") {
+		t.Fatalf("stdout = %q, want real polling output", stdout)
+	}
+	for _, want := range []string{"sample", "1/100", "2/100"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want substring %q", stdout, want)
+		}
+	}
+	if got := len(store.savedPolls); got < 2 {
+		t.Fatalf("saved poll count = %d, want at least 2", got)
 	}
 	if got := errOut.String(); got != "" {
 		t.Fatalf("stderr = %q, want empty", got)
@@ -151,16 +181,37 @@ func TestRun_ConfigWatchFlagCanSelectWatchMode(t *testing.T) {
 		return config.Config{App: &config.AppConfig{Watch: true}}, nil
 	}
 
-	app := New(WithConfigLoader(loader))
+	provider := &sequencedProvider{
+		id: "sample",
+		snapshots: []core.NormalizedSnapshot{
+			{ProviderID: "sample", CollectedAt: time.Unix(100, 0).UTC(), Rows: []core.QuotaRow{{Name: "requests", Used: 5, Limit: 100}}},
+		},
+	}
+	app := New(
+		WithConfigLoader(loader),
+		WithRegistry(stubRegistry{providers: []Provider{provider}}),
+	)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var out bytes.Buffer
 	var errOut bytes.Buffer
-	if err := app.Run(context.Background(), []string{"quotta"}, &out, &errOut); err != nil {
+	go func() {
+		provider.waitForCalls(t, 1)
+		cancel()
+	}()
+
+	err := app.Run(ctx, []string{"quotta"}, &out, &errOut)
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run() error = %v", err)
 	}
 
-	if got := out.String(); !strings.Contains(got, "Watch mode") {
-		t.Fatalf("stdout = %q, want watch mode placeholder output", got)
+	stdout := out.String()
+	if strings.Contains(stdout, "placeholder") {
+		t.Fatalf("stdout = %q, want real watch output", stdout)
+	}
+	if !strings.Contains(stdout, "5/100") {
+		t.Fatalf("stdout = %q, want rendered watch snapshot", stdout)
 	}
 }
 
@@ -204,6 +255,76 @@ func (s *stubStore) SavePoll(_ context.Context, snapshots []core.NormalizedSnaps
 	}
 	s.saved = append([]core.NormalizedSnapshot(nil), snapshots...)
 	return nil
+}
+
+type recordingStore struct {
+	mu         sync.Mutex
+	savedPolls [][]core.NormalizedSnapshot
+	err        error
+}
+
+func (s *recordingStore) SavePoll(_ context.Context, snapshots []core.NormalizedSnapshot) error {
+	if s.err != nil {
+		return s.err
+	}
+	copyOfSnapshots := append([]core.NormalizedSnapshot(nil), snapshots...)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.savedPolls = append(s.savedPolls, copyOfSnapshots)
+	return nil
+}
+
+type sequencedProvider struct {
+	id        string
+	snapshots []core.NormalizedSnapshot
+	err       error
+
+	mu      sync.Mutex
+	callCnt int
+	cond    *sync.Cond
+}
+
+func (s *sequencedProvider) ID() string {
+	return s.id
+}
+
+func (s *sequencedProvider) Fetch(context.Context) (core.NormalizedSnapshot, error) {
+	if s.err != nil {
+		return core.NormalizedSnapshot{}, s.err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cond == nil {
+		s.cond = sync.NewCond(&s.mu)
+	}
+	index := s.callCnt
+	if index >= len(s.snapshots) {
+		index = len(s.snapshots) - 1
+	}
+	s.callCnt++
+	s.cond.Broadcast()
+	return s.snapshots[index], nil
+}
+
+func (s *sequencedProvider) waitForCalls(t *testing.T, want int) {
+	t.Helper()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.mu.Lock()
+		if s.callCnt >= want {
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d provider calls", want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func assertSnapshotEqual(t *testing.T, got, want core.NormalizedSnapshot) {
