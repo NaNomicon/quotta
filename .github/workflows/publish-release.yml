@@ -1,0 +1,156 @@
+name: publish-release
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref_name }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Build archive
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          mkdir -p dist
+          GOOS="$GOOS" GOARCH="$GOARCH" go build -o dist/quotta ./src/cmd/quotta
+          tar -C dist -czf "dist/quotta_${TAG_NAME}_${GOOS}_${GOARCH}.tar.gz" quotta
+          rm dist/quotta
+
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
+          files: dist/quotta_${{ github.event.release.tag_name || github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz
+
+  checksums:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG_NAME" --dir dist --pattern 'quotta_*.tar.gz'
+
+      - name: Generate checksums
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          cd dist
+          shasum -a 256 quotta_*.tar.gz > quotta_${TAG_NAME}_checksums.txt
+
+      - name: Upload checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
+          files: dist/quotta_${{ github.event.release.tag_name || github.ref_name }}_checksums.txt
+
+  homebrew-tap-pr:
+    needs:
+      - release
+      - checksums
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out tap repository
+        uses: actions/checkout@v4
+        with:
+          repository: NaNomicon/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Download quotta source tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p release
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${{ github.repository }}/tarball/${TAG_NAME}" > "release/quotta_${TAG_NAME}_source.tar.gz"
+
+      - name: Compute source sha256
+        id: source-sha
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          sha=$(shasum -a 256 "release/quotta_${TAG_NAME}_source.tar.gz" | awk '{print $1}')
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Render Homebrew formula
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          SOURCE_SHA256: ${{ steps.source-sha.outputs.sha256 }}
+        run: |
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path('homebrew-tap/Formula/quotta.rb')
+          content = path.read_text()
+          content = content.replace('__QUOTTA_VERSION__', os.environ['TAG_NAME'])
+          content = content.replace('__QUOTTA_SHA256__', os.environ['SOURCE_SHA256'])
+          path.write_text(content)
+          PY
+
+      - name: Create Homebrew tap PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          commit-message: "chore(homebrew): update quotta formula for ${{ github.event.release.tag_name }}"
+          title: "chore(homebrew): update quotta formula for ${{ github.event.release.tag_name }}"
+          body: |
+            Updates `Formula/quotta.rb` for `${{ github.event.release.tag_name }}`.
+
+            - source URL: `https://github.com/${{ github.repository }}/archive/refs/tags/${{ github.event.release.tag_name }}.tar.gz`
+            - source sha256: `${{ steps.source-sha.outputs.sha256 }}`
+          branch: automation/quotta-${{ github.event.release.tag_name }}
+          delete-branch: true
+          author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          committer: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          signoff: false
+          add-paths: |
+            Formula/quotta.rb
